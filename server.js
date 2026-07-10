@@ -1,7 +1,19 @@
+// server.js - Express backend adapted for Netlify Functions with Supabase persistence
+
 const express = require('express');
-const sqlite3 = require('sqlite3').verbose();
 const cors = require('cors');
 const path = require('path');
+const { createClient } = require('@supabase/supabase-js');
+const bcrypt = require('bcryptjs');
+
+// Initialize Supabase client using environment variables (set in Netlify UI)
+const SUPABASE_URL = process.env.SUPABASE_URL;
+const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
+if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
+  console.error('Supabase configuration missing. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY env vars.');
+  process.exit(1);
+}
+const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -11,150 +23,99 @@ app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 app.use(express.static(path.join(__dirname, '.')));
 
-// Database setup
-const db = new sqlite3.Database('./database.sqlite', (err) => {
-    if (err) {
-        console.error('Error opening database', err.message);
-    } else {
-        console.log('Connected to the SQLite database.');
-        // Create table for storing app state
-        db.run(`CREATE TABLE IF NOT EXISTS app_state (
-            id INTEGER PRIMARY KEY,
-            state_json TEXT
-        )`, (err) => {
-            if (err) {
-                console.error('Error creating app_state table', err.message);
-            } else {
-                // Initialize state if empty
-                db.get(`SELECT * FROM app_state WHERE id = 1`, (err, row) => {
-                    if (!row) {
-                        const initialState = JSON.stringify({
-                            subjects: {},
-                            timetables: {},
-                            locked: {},
-                            settings: {
-                                startTime: '09:00', endTime: '16:00',
-                                periods: [
-                                    {type:'period', label:'Period 1', start:'9:00', end:'10:00'},
-                                    {type:'period', label:'Period 2', start:'10:00', end:'11:00'},
-                                    {type:'break', label:'Short Break', start:'11:00', end:'11:15'},
-                                    {type:'period', label:'Period 3', start:'11:15', end:'12:15'},
-                                    {type:'lunch', label:'Lunch Break', start:'12:15', end:'14:00'},
-                                    {type:'period', label:'Period 4', start:'14:00', end:'15:00'},
-                                    {type:'period', label:'Period 5', start:'15:00', end:'16:00'},
-                                ],
-                                sections: ['A','B','C']
-                            }
-                        });
-                        db.run(`INSERT INTO app_state (id, state_json) VALUES (1, ?)`, [initialState]);
-                    }
-                });
-            }
-        });
+// Helper: fetch or create app state row
+async function getAppState() {
+  const { data, error } = await supabase
+    .from('app_state')
+    .select('state_json')
+    .eq('id', 1)
+    .single();
+  if (error && error.code !== 'PGRST116') { // row not found is okay
+    throw error;
+  }
+  return data ? JSON.parse(data.state_json) : null;
+}
 
-        // Create table for users with name_or_section (for faculty name or student section)
-        db.run(`CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT UNIQUE,
-            password TEXT,
-            role TEXT,
-            name_or_section TEXT
-        )`, (err) => {
-            if (err) {
-                console.error('Error creating users table', err.message);
-            } else {
-                // Seed default users if empty
-                db.get(`SELECT count(*) as count FROM users`, (err, row) => {
-                    if (row && row.count === 0) {
-                        const stmt = db.prepare(`INSERT INTO users (username, password, role, name_or_section) VALUES (?, ?, ?, ?)`);
-                        stmt.run('admin', 'bdt2026', 'super_admin', '');
-                        stmt.run('faculty', 'password', 'faculty', 'Prof. Ramesh Kumar');
-                        stmt.run('student', 'password', 'student', 'A');
-                        stmt.finalize();
-                    }
-                });
-            }
-        });
+async function upsertAppState(stateObj) {
+  const stateJson = JSON.stringify(stateObj);
+  const { error } = await supabase
+    .from('app_state')
+    .upsert({ id: 1, state_json: stateJson }, { onConflict: 'id' });
+  if (error) throw error;
+}
+
+// ------------------- Login -------------------
+app.post('/api/login', async (req, res) => {
+  const { username, password } = req.body;
+  console.log('Login attempt:', username);
+  const { data, error } = await supabase
+    .from('users')
+    .select('id, username, password_hash, role, name_or_section')
+    .eq('username', username)
+    .single();
+  if (error || !data) {
+    console.error('Login error:', error ? error.message : 'User not found');
+    return res.status(401).json({ success: false, error: 'Invalid username or password' });
+  }
+  const valid = await bcrypt.compare(password, data.password_hash);
+  if (!valid) {
+    console.error('Login error: password mismatch');
+    return res.status(401).json({ success: false, error: 'Invalid username or password' });
+  }
+  const { password_hash, ...safeUser } = data;
+  return res.json({ success: true, user: safeUser });
+});
+
+// ------------------- Signup -------------------
+app.post('/api/signup', async (req, res) => {
+  const { username, password, role, name_or_section } = req.body;
+  if (!['faculty', 'student'].includes(role)) {
+    return res.status(400).json({ success: false, error: 'Invalid or unauthorized role' });
+  }
+  // Hash password before storing
+  const password_hash = await bcrypt.hash(password, 10);
+  const { error } = await supabase
+    .from('users')
+    .insert({ username, password_hash, role, name_or_section });
+  if (error) {
+    if (error.message.includes('already exists')) {
+      return res.status(400).json({ success: false, error: 'Username already exists' });
     }
+    console.error('Signup error:', error.message);
+    return res.status(500).json({ success: false, error: error.message });
+  }
+  return res.json({ success: true, message: 'User registered successfully!' });
 });
 
-// API endpoints
-
-// Login
-app.post('/api/login', (req, res) => {
-    const { username, password } = req.body;
-    db.get(`SELECT id, username, role, name_or_section FROM users WHERE username = ? AND password = ?`, [username, password], (err, row) => {
-        if (err) {
-            res.status(500).json({ success: false, error: err.message });
-            return;
-        }
-        if (row) {
-            res.json({ success: true, user: row });
-        } else {
-            res.status(401).json({ success: false, error: "Invalid username or password" });
-        }
-    });
-});
-
-// Signup
-app.post('/api/signup', (req, res) => {
-    const { username, password, role, name_or_section } = req.body;
-    
-    // Check if role is valid and prevent super_admin creation via signup
-    if (!['faculty', 'student'].includes(role)) {
-        res.status(400).json({ success: false, error: "Invalid or unauthorized role" });
-        return;
+// ------------------- Get State -------------------
+app.get('/api/state', async (req, res) => {
+  try {
+    const state = await getAppState();
+    if (!state) {
+      return res.status(404).json({ error: 'State not found' });
     }
-
-    db.run(
-        `INSERT INTO users (username, password, role, name_or_section) VALUES (?, ?, ?, ?)`,
-        [username, password, role, name_or_section],
-        function(err) {
-            if (err) {
-                if (err.message.includes('UNIQUE constraint failed')) {
-                    res.status(400).json({ success: false, error: "Username already exists" });
-                } else {
-                    res.status(500).json({ success: false, error: err.message });
-                }
-                return;
-            }
-            res.json({ success: true, message: "User registered successfully!" });
-        }
-    );
+    return res.json(state);
+  } catch (err) {
+    console.error('Get state error:', err.message);
+    return res.status(500).json({ error: err.message });
+  }
 });
 
-// Get state
-app.get('/api/state', (req, res) => {
-    db.get(`SELECT state_json FROM app_state WHERE id = 1`, (err, row) => {
-        if (err) {
-            res.status(500).json({ error: err.message });
-            return;
-        }
-        if (row) {
-            res.json(JSON.parse(row.state_json));
-        } else {
-            res.status(404).json({ error: "State not found" });
-        }
-    });
+// ------------------- Update State -------------------
+app.post('/api/state', async (req, res) => {
+  try {
+    await upsertAppState(req.body);
+    return res.json({ success: true, message: 'State updated successfully' });
+  } catch (err) {
+    console.error('Update state error:', err.message);
+    return res.status(500).json({ error: err.message });
+  }
 });
 
-// Update state
-app.post('/api/state', (req, res) => {
-    const newState = JSON.stringify(req.body);
-    db.run(`UPDATE app_state SET state_json = ? WHERE id = 1`, [newState], function(err) {
-        if (err) {
-            res.status(500).json({ error: err.message });
-            return;
-        }
-        res.json({ success: true, message: "State updated successfully" });
-    });
-});
-
-// Start server
-// Export the Express app for Netlify Functions
+// Export for Netlify Functions
 module.exports = app;
 
-// If this file is executed directly (local dev), start the server
+// Local development server
 if (require.main === module) {
   app.listen(PORT, () => {
     console.log(`Server is running on http://localhost:${PORT}`);

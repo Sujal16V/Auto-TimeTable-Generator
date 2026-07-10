@@ -1,9 +1,7 @@
 [build]
   command = "npm install"
-  publish = "public"
-
-[functions]
-  directory = "netlify/functions"
+  publish = "."
+  functions = "netlify/functions"
 
 # Redirect API calls to the Netlify Function wrapper
 [[redirects]]

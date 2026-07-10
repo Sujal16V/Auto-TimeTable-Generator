@@ -31,17 +31,23 @@ The backend is built with **Node.js**, **Express**, and **SQLite**. The frontend
 
 ---
 
-## Quick Start
+# Quick Start
 
 ```bash
 # 1. Install dependencies
 npm install
 
-# 2. Start the server
+# 2. Copy .env.example to .env and fill in your Supabase credentials
+cp .env.example .env
+# Edit .env and set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY
+
+# 3. (Optional) Run locally for testing
 node server.js
 
-# 3. Open your browser
-http://localhost:3000
+# 4. Deploy to Netlify
+# - Ensure the repo is linked in Netlify
+# - Add SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in Netlify Environment Variables
+# - Trigger a new deploy from Netlify dashboard
 ```
 
 ---
