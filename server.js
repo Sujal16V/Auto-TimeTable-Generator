@@ -151,6 +151,12 @@ app.post('/api/state', (req, res) => {
 });
 
 // Start server
-app.listen(PORT, () => {
+// Export the Express app for Netlify Functions
+module.exports = app;
+
+// If this file is executed directly (local dev), start the server
+if (require.main === module) {
+  app.listen(PORT, () => {
     console.log(`Server is running on http://localhost:${PORT}`);
-});
+  });
+}
